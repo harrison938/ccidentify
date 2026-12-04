@@ -188,6 +188,8 @@ async function login(req, env) {
   const domain = (env.ALLOWED_DOMAIN || "chargesecured.com").toLowerCase();
   const emailOk = /^[^@\s]+@[^@\s]+$/.test(email) && (allow.length ? allow.includes(email) : email.endsWith("@" + domain));
   await loadTeam(env).catch(() => {});
+  const dirRow = emailOk ? await directoryRowByEmail(env, email) : null;
+  if (dirRow && /^no$/i.test(dirRow.active || "")) return json({ error: "Your access to the CRM is turned off. Ask Harrison to turn it back on." }, 403);
   const personal = emailOk ? await personalHash(env, email) : null;
   const codeOk = personal ? await verifyPw(code, personal) : safeEq(await sha(code), await sha(env.TEAM_PASSCODE));
 
@@ -196,7 +198,7 @@ async function login(req, env) {
       env.DB.prepare("INSERT INTO attempts (ip, at) VALUES (?, ?)").bind(ip, now),
       env.DB.prepare("DELETE FROM attempts WHERE at < ?").bind(now - 24 * 3600 * 1000),
     ]);
-    return json({ error: emailOk ? "That passcode isn't right." : "Use your ChargeSecured work email." }, 401);
+    return json({ error: emailOk ? "That password isn't right. Ask Harrison if you need a new one." : "Use your ChargeSecured work email." }, 401);
   }
   const payload = b64uStr(JSON.stringify({ e: email, n: displayName(email), x: now + SESSION_HOURS * 3600 * 1000 }));
   const token = `${payload}.${await hmac(secretOf(env), payload)}`;
@@ -3083,7 +3085,8 @@ async function v6Routes(req, env, url, me) {
       const id = await saveFile(env, name, req.headers.get("content-type") || "application/octet-stream", bytes, me);
       return json({ id, name, size: bytes.length, type: req.headers.get("content-type") || "" });
     }
-    if (p[0] === "password" && req.method === "POST") return changePassword(env, me, await req.json().catch(() => ({})));
+    if (p[0] === "password" && req.method === "POST") { await ensureTeamAccess(env); return changePassword(env, me, await req.json().catch(() => ({}))); }
+    if (p[0] === "team") return teamRoutes(req, env, me, p);
     if (p[0] === "files" && p[1] && req.method === "GET") {
       const denied = await fileAccess(env, me, Number(p[1]));
       if (denied) return json({ error: denied }, 403);
@@ -3766,13 +3769,17 @@ async function personalHash(env, email) {
 async function changePassword(env, me, body) {
   const cur = String(body.current || ""), next = String(body.next || "");
   if (next.length < 10) return json({ error: "Use at least 10 characters for your new password." }, 400);
-  const ph = await personalHash(env, me.e);
-  const ok = ph ? await verifyPw(cur, ph) : (env.TEAM_PASSCODE && safeEq(await sha(cur), await sha(env.TEAM_PASSCODE)));
-  if (!ok) return json({ error: "Your current password isn't right." }, 401);
-  const row = await env.DB.prepare("SELECT id FROM directory WHERE lower(email) = lower(?)").bind(me.e).first();
+  const row = await env.DB.prepare("SELECT id, must_change FROM directory WHERE lower(email) = lower(?)").bind(me.e).first().catch(() => null);
+  // Right after signing in with a temporary password, the session itself is the proof; no need to type it again.
+  const firstTime = !!(body.first && row && /^yes$/i.test(row.must_change || ""));
+  if (!firstTime) {
+    const ph = await personalHash(env, me.e);
+    const ok = ph ? await verifyPw(cur, ph) : (env.TEAM_PASSCODE && safeEq(await sha(cur), await sha(env.TEAM_PASSCODE)));
+    if (!ok) return json({ error: "Your current password isn't right." }, 401);
+  }
   if (!row) return json({ error: "Your email isn't in the Company Directory yet. Ask an admin to add it." }, 400);
   await env.DB.batch([
-    env.DB.prepare("UPDATE directory SET password_hash = ? WHERE id = ?").bind(await hashPw(next), row.id),
+    env.DB.prepare("UPDATE directory SET password_hash = ?, must_change = 'No' WHERE id = ?").bind(await hashPw(next), row.id),
     env.DB.prepare(`INSERT INTO directory_activity (directory_id, "by", at, text) VALUES (?, ?, ?, ?)`).bind(row.id, me.n, new Date().toISOString(), "Changed their password"),
   ]);
   return json({ ok: true });
@@ -4141,6 +4148,309 @@ async function docusignCheck(env, origin) {
   out.what_to_fix = tips.length ? tips : ["Everything looks right." + (out.consent_link ? " Open consent_link while signed in to DocuSign and click Accept." : "")];
   return out;
 }
+/* ---------- Team access: Harrison adds people and resets passwords ----------
+ * New members get a temporary password shown once to Harrison; they pick their own at first sign-in.
+ * A member whose Active is "No" can't sign in, even with the team passcode. */
+let teamAccessReady = false;
+async function ensureTeamAccess(env) {
+  if (teamAccessReady) return;
+  await ensureV6(env);
+  const { results } = await env.DB.prepare("PRAGMA table_info(directory)").all();
+  const have = new Set(results.map(c => c.name));
+  for (const c of ["password_hash", "must_change"]) {
+    if (!have.has(c)) { try { await env.DB.prepare(`ALTER TABLE directory ADD COLUMN ${c} TEXT`).run(); } catch {} }
+  }
+  teamAccessReady = true;
+}
+const TEMP_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+function tempPassword() {
+  const b = crypto.getRandomValues(new Uint8Array(12));
+  const s = Array.from(b, x => TEMP_ALPHABET[x % TEMP_ALPHABET.length]).join("");
+  return `${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8, 12)}`;
+}
+function teamEmailOk(env, email) {
+  const allow = (env.TEAM_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  const domain = (env.ALLOWED_DOMAIN || "chargesecured.com").toLowerCase();
+  return /^[^@\s]+@[^@\s]+$/.test(email) && (allow.length ? allow.includes(email) : email.endsWith("@" + domain));
+}
+async function directoryRowByEmail(env, email) {
+  try { return await env.DB.prepare("SELECT * FROM directory WHERE lower(email) = lower(?) ORDER BY id LIMIT 1").bind(email).first(); }
+  catch { return null; }
+}
+const memberView = (r, lastSeen) => ({
+  id: r.id, name: r.name || "", full_name: r.full_name || "", title: r.title || "", email: r.email || "",
+  role: r.role || "Member", active: !/^no$/i.test(r.active || ""), color: r.color || "",
+  signin: /^no$/i.test(r.active || "") ? "off" : !r.email ? "no_email" : !r.password_hash ? "passcode" : /^yes$/i.test(r.must_change || "") ? "temporary" : "own",
+  last_seen: lastSeen || null,
+});
+async function teamRoutes(req, env, me, p) {
+  if (!isOwnerMe(me)) return json({ error: "Only Harrison can manage team access." }, 403);
+  await ensureTeamAccess(env);
+  const now = new Date().toISOString();
+  const log = (id, text) => env.DB.prepare(`INSERT INTO directory_activity (directory_id, "by", at, text) VALUES (?, ?, ?, ?)`).bind(id, me.n, now, text);
+  const done = async () => { teamLoadedAt = 0; await loadTeam(env, true); };
+
+  if (!p[1] && req.method === "GET") {
+    const { results } = await env.DB.prepare("SELECT * FROM directory ORDER BY lower(name)").all();
+    const seen = await env.DB.prepare("SELECT person, MAX(day) AS day FROM usage GROUP BY person").all().catch(() => ({ results: [] }));
+    const last = Object.fromEntries((seen.results || []).map(x => [x.person, x.day]));
+    return json({ items: results.filter(r => r.name).map(r => memberView(r, last[r.name])) });
+  }
+
+  if (!p[1] && req.method === "POST") {
+    const b = await req.json().catch(() => ({}));
+    const name = String(b.name || "").trim().slice(0, 40), email = String(b.email || "").trim().toLowerCase();
+    const full = String(b.full_name || "").trim().slice(0, 120), title = String(b.title || "").trim().slice(0, 120);
+    const role = b.role === "Admin" ? "Admin" : "Member";
+    if (!name) return json({ error: "Add the name they'll go by in the CRM." }, 400);
+    if (!teamEmailOk(env, email)) return json({ error: `Use their @${(env.ALLOWED_DOMAIN || "chargesecured.com").toLowerCase()} work email.` }, 400);
+    const { results } = await env.DB.prepare("SELECT id, name, email FROM directory").all();
+    if (results.some(r => String(r.email || "").toLowerCase() === email)) return json({ error: "Someone in the directory already has that email. Use Reset password instead." }, 409);
+    if (results.some(r => String(r.name || "").toLowerCase() === name.toLowerCase())) return json({ error: `Someone already goes by "${name}" in the CRM. Add a last initial so it's clear who's who.` }, 409);
+    const temp = tempPassword(), color = PALETTE[results.length % PALETTE.length];
+    const ins = await env.DB.prepare(`INSERT INTO directory (name, full_name, title, email, role, active, color, password_hash, must_change, added_by, created_at, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'Yes', ?, ?, 'Yes', ?, ?, ?, ?)`).bind(name, full || null, title || null, email, role, color, await hashPw(temp), me.n, now, me.n, now).run();
+    const id = ins.meta.last_row_id;
+    await log(id, `Added ${name} with a temporary password`).run();
+    await done();
+    const row = await env.DB.prepare("SELECT * FROM directory WHERE id = ?").bind(id).first();
+    return json({ member: memberView(row), temp_password: temp });
+  }
+
+  const id = Number(p[1]);
+  const row = id ? await env.DB.prepare("SELECT * FROM directory WHERE id = ?").bind(id).first() : null;
+  if (!row) return json({ error: "That team member is no longer in the directory." }, 404);
+
+  if (p[2] === "reset" && req.method === "POST") {
+    const b = await req.json().catch(() => ({}));
+    let email = String(row.email || "").trim().toLowerCase();
+    if (!email) {
+      email = String(b.email || "").trim().toLowerCase();
+      if (!teamEmailOk(env, email)) return json({ error: `Add ${row.name}'s @${(env.ALLOWED_DOMAIN || "chargesecured.com").toLowerCase()} work email.` }, 400);
+      const taken = await env.DB.prepare("SELECT id FROM directory WHERE lower(email) = ? AND id != ?").bind(email, id).first();
+      if (taken) return json({ error: "Someone else in the directory already has that email." }, 409);
+    }
+    const temp = tempPassword();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE directory SET email = ?, password_hash = ?, must_change = 'Yes', updated_by = ?, updated_at = ? WHERE id = ?").bind(email, await hashPw(temp), me.n, now, id),
+      log(id, "Password reset to a temporary one"),
+    ]);
+    if (!row.email) await done();
+    const fresh = await env.DB.prepare("SELECT * FROM directory WHERE id = ?").bind(id).first();
+    return json({ member: memberView(fresh), temp_password: temp });
+  }
+
+  if (p[2] === "active" && req.method === "POST") {
+    const b = await req.json().catch(() => ({}));
+    const on = !!b.active;
+    if (!on && (row.name === me.n || String(row.email || "").toLowerCase() === String(me.e).toLowerCase())) return json({ error: "You can't turn off your own access." }, 400);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE directory SET active = ?, updated_by = ?, updated_at = ? WHERE id = ?").bind(on ? "Yes" : "No", me.n, now, id),
+      log(id, on ? "Access turned back on" : "Access turned off"),
+    ]);
+    await done();
+    const fresh = await env.DB.prepare("SELECT * FROM directory WHERE id = ?").bind(id).first();
+    return json({ member: memberView(fresh) });
+  }
+  return json({ error: "Not found" }, 404);
+}
+
+/* Browser side of Team access. Injected into the app's main script, so it shares its helpers (S, api, modal, toast, esc, $). */
+function teamAccessClient() {
+  document.head.insertAdjacentHTML("beforeend", `<style>
+.ta-box{width:min(760px,100%)}
+.ta-head{display:flex;align-items:flex-start;gap:12px}
+.ta-head .btn{margin-left:auto}
+.ta-list{border:1px solid var(--line);border-radius:8px;max-height:min(56vh,520px);overflow-y:auto}
+.ta-row{display:grid;grid-template-columns:minmax(0,1fr) 168px 236px;gap:12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
+.ta-row:last-child{border-bottom:0}
+.ta-who{display:flex;align-items:center;gap:10px;min-width:0}
+.ta-who b{font-weight:500;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ta-who small{display:block;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ta-who .av{width:28px;height:28px;font-size:11px}
+.ta-row.off .ta-who{opacity:.55}
+.ta-state{font-size:12.5px;color:var(--muted);line-height:1.35}
+.ta-state b{display:inline-flex;align-items:center;gap:6px;font-weight:500;color:var(--text)}
+.ta-state b::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--faint)}
+.ta-state[data-s="own"] b::before{background:var(--green)}
+.ta-state[data-s="temporary"] b::before{background:var(--amber)}
+.ta-state[data-s="off"] b::before{background:var(--red)}
+.ta-acts{display:flex;gap:6px;justify-content:flex-end}
+.ta-cred{border:1px solid var(--line);border-radius:8px;background:var(--sunk);padding:14px 16px;display:grid;grid-template-columns:auto 1fr;gap:8px 16px;font-size:13.5px}
+.ta-cred span{color:var(--muted)}
+.ta-cred code{font:500 15px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em}
+.ta-note{font-size:12.5px;color:var(--muted);margin:0}
+.btn.ta-arm{background:var(--red);border-color:var(--red);color:#fff}
+.ta-search{height:34px}
+@media (max-width:640px){.ta-row{grid-template-columns:1fr;gap:6px}.ta-acts{justify-content:flex-start}}
+</style>`);
+  const SIGNIN = {
+    own: ["Own password", "Signs in with their own password"],
+    temporary: ["Temporary password", "Will pick their own at next sign-in"],
+    passcode: ["Team passcode", "No personal password yet"],
+    no_email: ["Team passcode", "No work email on file"],
+    off: ["Turned off", "Can't sign in"],
+  };
+  const seenLabel = (d) => d ? `Last active ${fmtDate(d)}` : "Not active yet";
+  const welcome = (m, pw) => `Hi ${m.name}, you're set up on the ChargeSecured CRM.\n\nSign in at ${location.origin}\nEmail: ${m.email}\nTemporary password: ${pw}\n\nYou'll be asked to choose your own password right after you sign in.`;
+  const copy = async (text, done) => { try { await navigator.clipboard.writeText(text); toast(done); } catch { toast("Couldn't copy. Select the text and copy it.", true); } };
+
+  function showCredentials(m, pw, isNew) {
+    modal(`<h2>${isNew ? `${esc(m.name)} is set up` : `New password for ${esc(m.name)}`}</h2>
+      <p class="m-sub">Share these with ${esc(m.name)}. This password is shown only once; they'll choose their own when they sign in.</p>
+      <div class="ta-cred"><span>Sign in at</span><b>${esc(location.host)}</b><span>Email</span><b>${esc(m.email)}</b><span>Password</span><code data-pw>${esc(pw)}</code></div>
+      <div class="m-foot"><button class="btn ghost" data-done>Done</button><button class="btn" data-copy-pw>Copy password</button><button class="btn primary" data-copy-msg>Copy welcome message</button></div>`, (box) => {
+      $("[data-copy-pw]", box).onclick = () => copy(pw, "Password copied");
+      $("[data-copy-msg]", box).onclick = (e) => { copy(welcome(m, pw), "Welcome message copied. Paste it in Slack or a text."); e.currentTarget.textContent = "Copied"; };
+      $("[data-done]", box).onclick = () => openTeamAccess();
+    });
+  }
+
+  function openAddMember() {
+    modal(`<h2>Add a team member</h2><p class="m-sub">They'll get a temporary password to sign in with, and show up everywhere the team is listed.</p>
+      <div class="m-grid">
+        <label>Full name<input class="input" data-k="full_name" placeholder="Alex Rivera" autocomplete="off" autofocus></label>
+        <label><span>Title <span class="faint">(optional)</span></span><input class="input" data-k="title" placeholder="Account Executive" autocomplete="off"></label>
+        <label>Work email<input class="input" type="email" data-k="email" placeholder="alex@chargesecured.com" autocomplete="off"></label>
+        <label>Shown in the CRM as<input class="input" data-k="name" placeholder="Alex" autocomplete="off"></label>
+        <label class="m-w2">Access<select class="input" data-k="role"><option value="Member">Member: works in the CRM</option><option value="Admin">Admin: also edits the Company Directory and opens files</option></select></label>
+      </div>
+      <div class="m-foot"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-save>Add and create password</button></div>`, (box) => {
+      const v = (k) => $(`[data-k="${k}"]`, box).value.trim();
+      const email = $('[data-k="email"]', box), name = $('[data-k="name"]', box), full = $('[data-k="full_name"]', box);
+      // Fill the short name and email from the full name until Harrison edits them himself.
+      const domain = (String(S.me.email).split("@")[1] || "chargesecured.com");
+      full.addEventListener("input", () => {
+        const first = full.value.trim().split(/\s+/)[0] || "";
+        if (!name.dataset.touched) name.value = first;
+        if (!email.dataset.touched) email.value = first ? `${first.toLowerCase().replace(/[^a-z0-9.-]/g, "")}@${domain}` : "";
+      });
+      name.addEventListener("input", () => { name.dataset.touched = "1"; });
+      email.addEventListener("input", () => { email.dataset.touched = "1"; });
+      $("[data-back]", box).onclick = () => openTeamAccess();
+      const save = $("[data-save]", box);
+      save.onclick = async () => {
+        if (!v("full_name") && !v("name")) return toast("Add their name.", true);
+        if (!v("email")) return toast("Add their work email.", true);
+        save.disabled = true;
+        try {
+          const r = await api("POST", "/api/v2/x/team", { name: v("name") || v("full_name").split(/\s+/)[0], full_name: v("full_name"), email: v("email"), title: v("title"), role: v("role") });
+          showCredentials(r.member, r.temp_password, true);
+          if (typeof refresh === "function") refresh(true);
+        } catch (e) { fail(e); save.disabled = false; }
+      };
+      box.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") save.click(); });
+    });
+  }
+
+  function setUpSignIn(m) {
+    modal(`<h2>Set up sign-in for ${esc(m.name)}</h2><p class="m-sub">Add their work email and they'll get a temporary password.</p>
+      <label class="m-w2">Work email<input class="input" type="email" data-k="email" placeholder="${esc(m.name.toLowerCase().replace(/\s+/g, ""))}@chargesecured.com" autocomplete="off" autofocus></label>
+      <div class="m-foot"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-save>Create password</button></div>`, (box) => {
+      $("[data-back]", box).onclick = () => openTeamAccess();
+      const save = $("[data-save]", box);
+      save.onclick = async () => {
+        save.disabled = true;
+        try { const r = await api("POST", `/api/v2/x/team/${m.id}/reset`, { email: $('[data-k="email"]', box).value.trim() }); showCredentials(r.member, r.temp_password, true); }
+        catch (e) { fail(e); save.disabled = false; }
+      };
+      box.addEventListener("keydown", (e) => { if (e.key === "Enter") save.click(); });
+    });
+  }
+  // Risky buttons ask once more in place ("Click to confirm") instead of a browser pop-up.
+  function armed(btn, label) {
+    if (btn.dataset.armed) return true;
+    const was = btn.textContent;
+    btn.dataset.armed = "1"; btn.textContent = label; btn.classList.add("ta-arm");
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = was; btn.classList.remove("ta-arm"); } }, 3500);
+    return false;
+  }
+  async function resetPassword(m, btn) {
+    if (!m.email) return setUpSignIn(m);
+    if (m.signin !== "passcode" && !armed(btn, "Confirm reset")) return;
+    try { const r = await api("POST", `/api/v2/x/team/${m.id}/reset`); showCredentials(r.member, r.temp_password, false); }
+    catch (e) { fail(e); }
+  }
+  async function setActive(m, on, btn) {
+    if (!on && !armed(btn, "Confirm turn off")) return;
+    try { await api("POST", `/api/v2/x/team/${m.id}/active`, { active: on }); toast(on ? `${m.name} can sign in again` : `${m.name}'s access is off`); openTeamAccess(); if (typeof refresh === "function") refresh(true); }
+    catch (e) { fail(e); }
+  }
+
+  async function openTeamAccess() {
+    let items;
+    try { items = (await api("GET", "/api/v2/x/team")).items; } catch (e) { return fail(e); }
+    const on = items.filter(m => m.active), off = items.filter(m => !m.active);
+    const row = (m) => {
+      const [label, hint] = SIGNIN[m.signin] || SIGNIN.passcode;
+      const acts = !m.active ? `<button class="btn sm" data-on="${m.id}">Turn on</button>`
+        : `<button class="btn sm" data-reset="${m.id}">${m.signin === "no_email" ? "Set up sign-in" : m.signin === "passcode" ? "Create password" : "Reset password"}</button>${m.name === S.me.name || (m.email && m.email.toLowerCase() === String(S.me.email).toLowerCase()) ? "" : `<button class="btn sm ghost" data-off="${m.id}">Turn off</button>`}`;
+      return `<div class="ta-row${m.active ? "" : " off"}">
+        <div class="ta-who">${av(m.name)}<span style="min-width:0"><b>${esc(m.full_name || m.name)}${m.role === "Admin" ? ` <small style="display:inline;color:var(--blue)">Admin</small>` : ""}</b><small>${esc([m.title, m.email].filter(Boolean).join(" · ") || "No email yet")}</small></span></div>
+        <div class="ta-state" data-s="${m.signin}"><b>${label}</b><br>${esc(m.active ? seenLabel(m.last_seen) : hint)}</div>
+        <div class="ta-acts">${acts}</div></div>`;
+    };
+    modal(`<div class="ta-head"><div><h2>Team access</h2><p class="m-sub" style="margin-top:4px">${on.length} can sign in${off.length ? ` · ${off.length} turned off` : ""}</p></div><button class="btn primary" data-add autofocus>Add member</button></div>
+      ${items.length > 8 ? `<input class="input ta-search" type="search" placeholder="Find a person" data-find>` : ""}
+      <div class="ta-list">${[...on, ...off].map(row).join("") || `<div class="ta-row"><span class="muted">No one in the directory yet.</span></div>`}</div>
+      <p class="ta-note">Passwords are stored encrypted, so no one can see them. Reset gives a new temporary password and the old one stops working.</p>
+      <div class="m-foot"><button class="btn" data-close>Close</button></div>`, (box) => {
+      box.classList.add("ta-box");
+      const byId = (id) => items.find(m => m.id === Number(id));
+      $("[data-close]", box).onclick = closeModal;
+      $("[data-add]", box).onclick = openAddMember;
+      const find = $("[data-find]", box);
+      if (find) find.addEventListener("input", () => { const q = find.value.trim().toLowerCase(); $$(".ta-row", box).forEach(r => { r.hidden = !!q && !r.textContent.toLowerCase().includes(q); }); });
+      box.addEventListener("click", (e) => {
+        const r = e.target.closest("[data-reset]"), o = e.target.closest("[data-off]"), n = e.target.closest("[data-on]");
+        if (r) resetPassword(byId(r.dataset.reset), r);
+        if (o) setActive(byId(o.dataset.off), false, o);
+        if (n) setActive(byId(n.dataset.on), true, n);
+      });
+    });
+  }
+
+  function openFirstPassword() {
+    modal(`<h2>Choose your password</h2><p class="m-sub">You signed in with a temporary password. Pick your own now; use at least 10 characters.</p>
+      <label class="m-w2">New password<input class="input" type="password" data-k="new" autocomplete="new-password" autofocus></label>
+      <label class="m-w2">New password again<input class="input" type="password" data-k="new2" autocomplete="new-password"></label>
+      <div class="m-foot"><button class="btn primary" data-save>Save password</button></div>`, (box) => {
+      const v = (k) => $(`[data-k="${k}"]`, box).value;
+      const save = $("[data-save]", box);
+      save.onclick = async () => {
+        if (v("new").length < 10) return toast("Use at least 10 characters.", true);
+        if (v("new") !== v("new2")) return toast("The passwords don't match.", true);
+        try { await api("POST", "/api/v2/x/password", { first: true, next: v("new") }); S.me.must_change = false; closeModal(); toast("Password saved. Use it next time you sign in."); }
+        catch (e) { fail(e); }
+      };
+      box.addEventListener("keydown", (e) => { if (e.key === "Enter") save.click(); });
+    });
+  }
+
+  const baseShell = renderShell;
+  renderShell = function () {
+    baseShell.apply(this, arguments);
+    if (S.me && S.me.owner) {
+      const anchor = $('.rail [data-act="export"]');
+      if (anchor && !$(".rail [data-team-access]")) {
+        anchor.insertAdjacentHTML("afterend", `<button class="nav" data-team-access><span>Team access</span></button>`);
+        $(".rail [data-team-access]").onclick = () => { $(".rail").classList.remove("open"); openTeamAccess(); };
+      }
+    }
+    if (S.me && S.me.must_change && !S.firstPwShown) { S.firstPwShown = true; setTimeout(openFirstPassword, 60); }
+  };
+}
+{
+  // Sign-in copy: people now have their own passwords; the team passcode still works for anyone without one.
+  for (const [a, b] of [
+    ["Use your ChargeSecured work email and the team passcode.", "Use your ChargeSecured work email and password."],
+    ['<label for="pc">Team passcode</label>', '<label for="pc">Password</label>'],
+    ["Enter the team passcode.", "Enter your password."],
+  ]) if (PAGE_V.split(a).length === 2) PAGE_V = PAGE_V.replace(a, () => b);
+  const anchor = "\nboot();\n})();";
+  if (PAGE_V.split(anchor).length === 2) PAGE_V = PAGE_V.replace(anchor, () => `\n(${teamAccessClient.toString()})();${anchor}`);
+}
+
 export default {
   async scheduled(controller, env, ctx) { ctx.waitUntil(dailyDigest(env)); },
   async fetch(req, env) {
@@ -4170,7 +4480,9 @@ export default {
 
       const me = await readSession(req, env);
       if (!me) return json({ error: "Your session ended. Sign in again." }, 401);
-      if (url.pathname === "/api/v2/me") { const p = member(me.n) || {}; return json({ email: me.e, name: me.n, admin: isAdmin(me.n), owner: isOwnerMe(me), approver: isApprover(me), full_name: p.full_name || "", title: p.title || "" }); }
+      const meRow = TEAM.some(t => t.name === me.n) ? null : await directoryRowByEmail(env, me.e);
+      if (meRow && /^no$/i.test(meRow.active || "")) return json({ error: "Your access to the CRM is turned off." }, 401, { "set-cookie": `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0` });
+      if (url.pathname === "/api/v2/me") { const p = member(me.n) || {}; const row = await directoryRowByEmail(env, me.e); return json({ email: me.e, name: me.n, admin: isAdmin(me.n), owner: isOwnerMe(me), approver: isApprover(me), full_name: p.full_name || "", title: p.title || "", must_change: !!(row && /^yes$/i.test(row.must_change || "")) }); }
       if (url.pathname.startsWith("/api/v2/x/")) return await v6Routes(req, env, url, me);
       if (url.pathname.startsWith("/api/v2/advisors")) await ensureAdvisorTables(env);
       await ensureIntegrationTables(env);
