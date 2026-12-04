@@ -4267,6 +4267,7 @@ function teamAccessClient() {
 .ta-who{display:flex;align-items:center;gap:10px;min-width:0}
 .ta-who b{font-weight:500;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ta-who small{display:block;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ta-who small.ta-email{white-space:normal;overflow-wrap:anywhere}
 .ta-who .av{width:28px;height:28px;font-size:11px}
 .ta-row.off .ta-who{opacity:.55}
 .ta-state{font-size:12.5px;color:var(--muted);line-height:1.35}
@@ -4386,7 +4387,7 @@ function teamAccessClient() {
       const acts = !m.active ? `<button class="btn sm" data-on="${m.id}">Turn on</button>`
         : `<button class="btn sm" data-reset="${m.id}">${m.signin === "no_email" ? "Set up sign-in" : m.signin === "passcode" ? "Create password" : "Reset password"}</button>${m.name === S.me.name || (m.email && m.email.toLowerCase() === String(S.me.email).toLowerCase()) ? "" : `<button class="btn sm ghost" data-off="${m.id}">Turn off</button>`}`;
       return `<div class="ta-row${m.active ? "" : " off"}">
-        <div class="ta-who">${av(m.name)}<span style="min-width:0"><b>${esc(m.full_name || m.name)}${m.role === "Admin" ? ` <small style="display:inline;color:var(--blue)">Admin</small>` : ""}</b><small>${esc([m.title, m.email].filter(Boolean).join(" · ") || "No email yet")}</small></span></div>
+        <div class="ta-who">${av(m.name)}<span style="min-width:0"><b>${esc(m.full_name || m.name)}${m.role === "Admin" ? ` <small style="display:inline;color:var(--blue)">Admin</small>` : ""}</b>${m.title ? `<small>${esc(m.title)}</small>` : ""}<small class="ta-email" title="${esc(m.email || "")}">${esc(m.email || "No email yet")}</small></span></div>
         <div class="ta-state" data-s="${m.signin}"><b>${label}</b><br>${esc(m.active ? seenLabel(m.last_seen) : hint)}</div>
         <div class="ta-acts">${acts}</div></div>`;
     };
