@@ -1,0 +1,12 @@
+{
+  "name": "ccidentify-crm",
+  "private": true,
+  "description": "ChargeSecured CRM (ccidentify.com): a single Cloudflare Worker serving the app and its API from D1.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^3.90.0"
+  }
+}

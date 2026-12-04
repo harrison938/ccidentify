@@ -1,0 +1,25 @@
+name = "ccidentify-crm"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# The CRM database (Cloudflare D1)
+[[d1_databases]]
+binding = "DB"
+database_name = "crm"
+database_id = "4521a411-692f-4f49-981b-47d3fbb54cbd"
+
+# Morning brief (8:30 AM Eastern, weekdays) and the Monday team report.
+# Cloudflare runs in UTC, so this fires at 12:30 and 13:30 UTC and the code sends only at 8:30 AM New York time.
+[triggers]
+crons = ["30 12,13 * * 1-5"]
+
+# Optional: uncomment to store uploaded files in R2 instead of the database
+# [[r2_buckets]]
+# binding = "FILES"
+# bucket_name = "ccidentify-files"
+
+# Secrets are NOT stored in this repo. Add them in Cloudflare (or with `wrangler secret put NAME`):
+# TEAM_PASSCODE, SESSION_SECRET, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET,
+# GOOGLE_SERVICE_ACCOUNT, ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, ZOOM_CLIENT_SECRET,
+# DOCUSIGN_INTEGRATION_KEY, DOCUSIGN_USER_ID, DOCUSIGN_ACCOUNT_ID, DOCUSIGN_PRIVATE_KEY
+# Plain settings (Text) such as DOCUSIGN_ENV and ZOOM_HOST are set in the dashboard too.
