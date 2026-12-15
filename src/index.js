@@ -4283,7 +4283,21 @@ function teamAccessClient() {
 .ta-note{font-size:12.5px;color:var(--muted);margin:0}
 .btn.ta-arm{background:var(--red);border-color:var(--red);color:#fff}
 .ta-search{height:34px}
-@media (max-width:640px){.ta-row{grid-template-columns:1fr;gap:6px}.ta-acts{justify-content:flex-start}}
+.ta-group{padding:7px 14px;font-size:12px;font-weight:600;color:var(--text);background:var(--sunk);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:1;display:flex;gap:8px;align-items:baseline}
+.ta-group small{font-weight:400;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.ta-row.flash{animation:taflash 2.6s ease-out}
+@keyframes taflash{0%,35%{background:var(--blue-soft)}100%{background:transparent}}
+.ta-err{color:var(--red);font-size:12px;font-weight:400}
+.ta-err:empty{display:none}
+.modal-box label.bad .input{border-color:var(--red)}
+.ta-pw{position:relative;display:block}
+.ta-pw .input{padding-right:64px}
+.ta-show{position:absolute;right:4px;top:50%;transform:translateY(-50%);height:28px;padding:0 10px;font-size:12.5px}
+.ta-checks{display:flex;gap:16px;font-size:12.5px;color:var(--muted);margin-top:-2px}
+.ta-checks span::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;border:1.5px solid var(--faint);margin-right:6px;vertical-align:1px}
+.ta-checks span.ok{color:var(--green)}
+.ta-checks span.ok::before{background:var(--green);border-color:var(--green)}
+@media (max-width:640px){.ta-row{grid-template-columns:1fr;gap:6px}.ta-acts{justify-content:flex-start}.ta-group small{display:none}}
 </style>`);
   const SIGNIN = {
     own: ["Own password", "Signs in with their own password"],
@@ -4300,12 +4314,33 @@ function teamAccessClient() {
     modal(`<h2>${isNew ? `${esc(m.name)} is set up` : `New password for ${esc(m.name)}`}</h2>
       <p class="m-sub">Share these with ${esc(m.name)}. This password is shown only once; they'll choose their own when they sign in.</p>
       <div class="ta-cred"><span>Sign in at</span><b>${esc(location.host)}</b><span>Email</span><b>${esc(m.email)}</b><span>Password</span><code data-pw>${esc(pw)}</code></div>
-      <div class="m-foot"><button class="btn ghost" data-done>Done</button><button class="btn" data-copy-pw>Copy password</button><button class="btn primary" data-copy-msg>Copy welcome message</button></div>`, (box) => {
+      <div class="m-foot">${isNew ? `<button class="btn ghost" data-another style="margin-right:auto">Add another</button>` : ""}<button class="btn ghost" data-done>Done</button><button class="btn" data-copy-pw>Copy password</button><button class="btn primary" data-copy-msg>Copy welcome message</button></div>`, (box) => {
       $("[data-copy-pw]", box).onclick = () => copy(pw, "Password copied");
       $("[data-copy-msg]", box).onclick = (e) => { copy(welcome(m, pw), "Welcome message copied. Paste it in Slack or a text."); e.currentTarget.textContent = "Copied"; };
-      $("[data-done]", box).onclick = () => openTeamAccess();
+      $("[data-done]", box).onclick = () => openTeamAccess(m.id);
+      const another = $("[data-another]", box);
+      if (another) another.onclick = () => openAddMember();
     });
   }
+  // Field errors show under the field, not in a toast.
+  const fieldErr = (box, k, msg) => {
+    const input = $(`[data-k="${k}"]`, box), label = input.closest("label");
+    let el = $(".ta-err", label);
+    if (!el) { label.insertAdjacentHTML("beforeend", `<span class="ta-err"></span>`); el = $(".ta-err", label); }
+    el.textContent = msg || ""; label.classList.toggle("bad", !!msg);
+    if (msg) input.focus();
+    return !!msg;
+  };
+  const clearErrs = (box) => $$(".ta-err", box).forEach(e => { e.textContent = ""; e.closest("label").classList.remove("bad"); });
+  const emailProblem = (email, people, selfId) => {
+    const domain = String(S.me.email).split("@")[1] || "chargesecured.com";
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return "Enter a full email address.";
+    if (!email.endsWith("@" + domain)) return `Use their @${domain} work email.`;
+    const dupe = people.find(p => p.id !== selfId && p.email && p.email.toLowerCase() === email);
+    if (dupe) return `${dupe.name} already uses this email.`;
+    return "";
+  };
+  let PEOPLE = [];
 
   function openAddMember() {
     modal(`<h2>Add a team member</h2><p class="m-sub">They'll get a temporary password to sign in with, and show up everywhere the team is listed.</p>
@@ -4330,15 +4365,25 @@ function teamAccessClient() {
       email.addEventListener("input", () => { email.dataset.touched = "1"; });
       $("[data-back]", box).onclick = () => openTeamAccess();
       const save = $("[data-save]", box);
+      box.addEventListener("input", (e) => { const l = e.target.closest("label.bad"); if (l) { l.classList.remove("bad"); $(".ta-err", l).textContent = ""; } });
       save.onclick = async () => {
-        if (!v("full_name") && !v("name")) return toast("Add their name.", true);
-        if (!v("email")) return toast("Add their work email.", true);
-        save.disabled = true;
+        clearErrs(box);
+        const short = v("name") || v("full_name").split(/\s+/)[0], mail = v("email").toLowerCase();
+        if (!v("full_name") && !short) return fieldErr(box, "full_name", "Add their name.");
+        if (fieldErr(box, "email", emailProblem(mail, PEOPLE))) return;
+        const same = PEOPLE.find(p => p.name.toLowerCase() === short.toLowerCase());
+        if (same) { const ini = (v("full_name").split(/\s+/)[1] || "").charAt(0).toUpperCase(); return fieldErr(box, "name", `${same.name} is taken. Add a last initial${ini ? `, like ${short} ${ini}` : ""}.`); }
+        save.disabled = true; save.textContent = "Adding…";
         try {
-          const r = await api("POST", "/api/v2/x/team", { name: v("name") || v("full_name").split(/\s+/)[0], full_name: v("full_name"), email: v("email"), title: v("title"), role: v("role") });
+          const r = await api("POST", "/api/v2/x/team", { name: short, full_name: v("full_name"), email: mail, title: v("title"), role: v("role") });
+          PEOPLE.push(r.member);
           showCredentials(r.member, r.temp_password, true);
           if (typeof refresh === "function") refresh(true);
-        } catch (e) { fail(e); save.disabled = false; }
+        } catch (e) {
+          const msg = (e && e.message) || "";
+          if (/email/i.test(msg)) fieldErr(box, "email", msg); else if (/goes by/i.test(msg)) fieldErr(box, "name", msg); else fail(e);
+          save.disabled = false; save.textContent = "Add and create password";
+        }
       };
       box.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") save.click(); });
     });
@@ -4346,14 +4391,19 @@ function teamAccessClient() {
 
   function setUpSignIn(m) {
     modal(`<h2>Set up sign-in for ${esc(m.name)}</h2><p class="m-sub">Add their work email and they'll get a temporary password.</p>
-      <label class="m-w2">Work email<input class="input" type="email" data-k="email" placeholder="${esc(m.name.toLowerCase().replace(/\s+/g, ""))}@chargesecured.com" autocomplete="off" autofocus></label>
+      <label class="m-w2">Work email<input class="input" type="email" data-k="email" value="${esc(m.name.toLowerCase().replace(/[^a-z0-9.-]/g, ""))}@${esc(String(S.me.email).split("@")[1] || "chargesecured.com")}" autocomplete="off"></label>
       <div class="m-foot"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-save>Create password</button></div>`, (box) => {
       $("[data-back]", box).onclick = () => openTeamAccess();
       const save = $("[data-save]", box);
+      const input = $('[data-k="email"]', box);
+      setTimeout(() => { input.focus(); input.setSelectionRange(0, input.value.indexOf("@")); }, 30);
       save.onclick = async () => {
+        clearErrs(box);
+        const mail = input.value.trim().toLowerCase();
+        if (fieldErr(box, "email", emailProblem(mail, PEOPLE, m.id))) return;
         save.disabled = true;
-        try { const r = await api("POST", `/api/v2/x/team/${m.id}/reset`, { email: $('[data-k="email"]', box).value.trim() }); showCredentials(r.member, r.temp_password, true); }
-        catch (e) { fail(e); save.disabled = false; }
+        try { const r = await api("POST", `/api/v2/x/team/${m.id}/reset`, { email: mail }); showCredentials(r.member, r.temp_password, true); }
+        catch (e) { if (/email/i.test((e && e.message) || "")) fieldErr(box, "email", e.message); else fail(e); save.disabled = false; }
       };
       box.addEventListener("keydown", (e) => { if (e.key === "Enter") save.click(); });
     });
@@ -4374,26 +4424,36 @@ function teamAccessClient() {
   }
   async function setActive(m, on, btn) {
     if (!on && !armed(btn, "Confirm turn off")) return;
-    try { await api("POST", `/api/v2/x/team/${m.id}/active`, { active: on }); toast(on ? `${m.name} can sign in again` : `${m.name}'s access is off`); openTeamAccess(); if (typeof refresh === "function") refresh(true); }
+    try { await api("POST", `/api/v2/x/team/${m.id}/active`, { active: on }); toast(on ? `${m.name} can sign in again` : `${m.name}'s access is off`); openTeamAccess(m.id); if (typeof refresh === "function") refresh(true); }
     catch (e) { fail(e); }
   }
 
-  async function openTeamAccess() {
+  const isMe = (m) => m.name === S.me.name || (m.email && m.email.toLowerCase() === String(S.me.email).toLowerCase());
+  async function openTeamAccess(flashId) {
     let items;
     try { items = (await api("GET", "/api/v2/x/team")).items; } catch (e) { return fail(e); }
+    PEOPLE = items;
     const on = items.filter(m => m.active), off = items.filter(m => !m.active);
+    // People who still need something from Harrison come first.
+    const GROUPS = [
+      ["Not set up yet", "Still on the team passcode. Give them their own password.", m => m.active && (m.signin === "passcode" || m.signin === "no_email")],
+      ["Waiting for first sign-in", "They'll choose their own password when they sign in.", m => m.signin === "temporary"],
+      ["Set up", "Signing in with their own password.", m => m.signin === "own"],
+      ["Turned off", "Can't sign in.", m => !m.active],
+    ];
     const row = (m) => {
       const [label, hint] = SIGNIN[m.signin] || SIGNIN.passcode;
       const acts = !m.active ? `<button class="btn sm" data-on="${m.id}">Turn on</button>`
-        : `<button class="btn sm" data-reset="${m.id}">${m.signin === "no_email" ? "Set up sign-in" : m.signin === "passcode" ? "Create password" : "Reset password"}</button>${m.name === S.me.name || (m.email && m.email.toLowerCase() === String(S.me.email).toLowerCase()) ? "" : `<button class="btn sm ghost" data-off="${m.id}">Turn off</button>`}`;
-      return `<div class="ta-row${m.active ? "" : " off"}">
+        : isMe(m) && typeof openPassword === "function" ? `<button class="btn sm" data-mine>Change my password</button>`
+        : `<button class="btn sm" data-reset="${m.id}">${m.signin === "no_email" ? "Set up sign-in" : m.signin === "passcode" ? "Create password" : "Reset password"}</button>${isMe(m) ? "" : `<button class="btn sm ghost" data-off="${m.id}">Turn off</button>`}`;
+      return `<div class="ta-row${m.active ? "" : " off"}${m.id === flashId ? " flash" : ""}" data-id="${m.id}">
         <div class="ta-who">${av(m.name)}<span style="min-width:0"><b>${esc(m.full_name || m.name)}${m.role === "Admin" ? ` <small style="display:inline;color:var(--blue)">Admin</small>` : ""}</b>${m.title ? `<small>${esc(m.title)}</small>` : ""}<small class="ta-email" title="${esc(m.email || "")}">${esc(m.email || "No email yet")}</small></span></div>
         <div class="ta-state" data-s="${m.signin}"><b>${label}</b><br>${esc(m.active ? seenLabel(m.last_seen) : hint)}</div>
         <div class="ta-acts">${acts}</div></div>`;
     };
-    modal(`<div class="ta-head"><div><h2>Team access</h2><p class="m-sub" style="margin-top:4px">${on.length} can sign in${off.length ? ` · ${off.length} turned off` : ""}</p></div><button class="btn primary" data-add autofocus>Add member</button></div>
+    modal(`<div class="ta-head"><div><h2>Team access</h2><p class="m-sub" style="margin-top:4px">${items.filter(m => m.signin === "own").length} of ${on.length} set up with their own password${off.length ? ` · ${off.length} turned off` : ""}</p></div><button class="btn primary" data-add autofocus>Add member</button></div>
       ${items.length > 8 ? `<input class="input ta-search" type="search" placeholder="Find a person" data-find>` : ""}
-      <div class="ta-list">${[...on, ...off].map(row).join("") || `<div class="ta-row"><span class="muted">No one in the directory yet.</span></div>`}</div>
+      <div class="ta-list">${GROUPS.map(([h, hint, test]) => { const g = items.filter(test); return g.length ? `<div class="ta-sec"><div class="ta-group">${h} · ${g.length}<small>${hint}</small></div>${g.map(row).join("")}</div>` : ""; }).join("") || `<div class="ta-row"><span class="muted">No one in the directory yet. Click Add member to start.</span></div>`}</div>
       <p class="ta-note">Passwords are stored encrypted, so no one can see them. Reset gives a new temporary password and the old one stops working.</p>
       <div class="m-foot"><button class="btn" data-close>Close</button></div>`, (box) => {
       box.classList.add("ta-box");
@@ -4401,28 +4461,43 @@ function teamAccessClient() {
       $("[data-close]", box).onclick = closeModal;
       $("[data-add]", box).onclick = openAddMember;
       const find = $("[data-find]", box);
-      if (find) find.addEventListener("input", () => { const q = find.value.trim().toLowerCase(); $$(".ta-row", box).forEach(r => { r.hidden = !!q && !r.textContent.toLowerCase().includes(q); }); });
+      if (find) find.addEventListener("input", () => { const q = find.value.trim().toLowerCase(); $$(".ta-sec", box).forEach(sec => { let any = false; $$(".ta-row", sec).forEach(r => { r.hidden = !!q && !r.textContent.toLowerCase().includes(q); any = any || !r.hidden; }); sec.hidden = !any; }); });
+      if (flashId) { const f = $(`.ta-row[data-id="${flashId}"]`, box); if (f) f.scrollIntoView({ block: "nearest" }); }
       box.addEventListener("click", (e) => {
         const r = e.target.closest("[data-reset]"), o = e.target.closest("[data-off]"), n = e.target.closest("[data-on]");
         if (r) resetPassword(byId(r.dataset.reset), r);
         if (o) setActive(byId(o.dataset.off), false, o);
         if (n) setActive(byId(n.dataset.on), true, n);
+        if (e.target.closest("[data-mine]")) openPassword();
       });
     });
   }
 
   function openFirstPassword() {
     modal(`<h2>Choose your password</h2><p class="m-sub">You signed in with a temporary password. Pick your own now; use at least 10 characters.</p>
-      <label class="m-w2">New password<input class="input" type="password" data-k="new" autocomplete="new-password" autofocus></label>
+      <label class="m-w2">New password<span class="ta-pw"><input class="input" type="password" data-k="new" autocomplete="new-password" autofocus><button type="button" class="btn ghost ta-show" data-show>Show</button></span></label>
       <label class="m-w2">New password again<input class="input" type="password" data-k="new2" autocomplete="new-password"></label>
-      <div class="m-foot"><button class="btn primary" data-save>Save password</button></div>`, (box) => {
+      <div class="ta-checks"><span data-c="len">10 or more characters</span><span data-c="match">Both match</span></div>
+      <div class="m-foot"><button class="btn primary" data-save disabled>Save password</button></div>`, (box) => {
       const v = (k) => $(`[data-k="${k}"]`, box).value;
       const save = $("[data-save]", box);
+      const check = () => {
+        const len = v("new").length >= 10, match = len && v("new") === v("new2");
+        $('[data-c="len"]', box).classList.toggle("ok", len); $('[data-c="match"]', box).classList.toggle("ok", match);
+        save.disabled = !match;
+      };
+      box.addEventListener("input", check);
+      $("[data-show]", box).onclick = (e) => {
+        const show = $('[data-k="new"]', box).type === "password";
+        $$('input[data-k^="new"]', box).forEach(i => { i.type = show ? "text" : "password"; });
+        e.currentTarget.textContent = show ? "Hide" : "Show";
+      };
       save.onclick = async () => {
         if (v("new").length < 10) return toast("Use at least 10 characters.", true);
         if (v("new") !== v("new2")) return toast("The passwords don't match.", true);
+        save.disabled = true;
         try { await api("POST", "/api/v2/x/password", { first: true, next: v("new") }); S.me.must_change = false; closeModal(); toast("Password saved. Use it next time you sign in."); }
-        catch (e) { fail(e); }
+        catch (e) { fail(e); save.disabled = false; }
       };
       box.addEventListener("keydown", (e) => { if (e.key === "Enter") save.click(); });
     });
