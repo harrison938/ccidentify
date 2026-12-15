@@ -2,6 +2,10 @@ name = "ccidentify-crm"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
+# The app sends some of its own functions to the browser with Function.toString().
+# Wrangler's default keep_names adds a __name() helper the browser doesn't have, which blanks the page.
+keep_names = false
+
 # The CRM database (Cloudflare D1)
 [[d1_databases]]
 binding = "DB"
